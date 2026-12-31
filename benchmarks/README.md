@@ -122,8 +122,8 @@ Main techniques (all preserving C++ semantics, assuming single-threaded world us
 - **Per-instance cached reuse** (equivalents of C++ stack objects): `Dispatcher` caches
   `CollisionObjectWrapper×2` + `ManifoldResult` for near-callbacks (`ManifoldPoint` gets a
   full-reset `Set` and is used as scratch); `ConvexConvexAlgorithm` caches the GJK
-  inputs/solver/detector (reused per collision pair); `BoxBoxCollisionAlgorithm` caches
-  the `BoxBoxDetector`; `CollisionWorld` caches the raycast `CastResult`/`SphereShape`/
+  inputs/solver/detector (reused per collision pair). `BoxBoxCollisionAlgorithm` passes
+  the two transforms directly to `BoxBoxDetector`. `CollisionWorld` caches the raycast `CastResult`/`SphereShape`/
   `VoronoiSimplexSolver`/convex sweepers/`LocalRayResult`; `DbvtBroadphase` caches the
   `DbvtTreeCollider` and `BroadphaseRayTester`.
 - **Object pooling**: `HashedOverlappingPairCache` pools `BroadphasePair`;
@@ -167,7 +167,7 @@ dotnet run -c Release --project benchmarks/BulletSharp.SoftBody.Benchmarks -- --
 # Full BenchmarkDotNet run
 dotnet run -c Release --project benchmarks/BulletSharp.SoftBody.Benchmarks -- --filter "*"
 
-# Deterministic zero-allocation gate (float & double precision)
+# Steady-state allocation checks for simulation and face rays (float & double precision)
 dotnet run -c Release --project benchmarks/BulletSharp.SoftBody.Benchmarks -- --verify
 dotnet run -c Release --project benchmarks/BulletSharp.SoftBody.Benchmarks -p:Precision=double -- --verify
 ```
@@ -193,3 +193,17 @@ both benchmarks (`centerY=5.772, sphereY=6.769, rcontacts=2` on `ClothRigidColli
   simulation trajectories.
 - `RContact` and `SContact` are value types stored in capacity-retained `List<T>` buffers cleared each
   step; `SparseSdf` cells and `DefaultSoftBodySolver` body lists are reused in steady state.
+
+## Soft-body topology benchmarks
+
+`TopologyBenchmarks` measures bending constraints at graph distances 2 and 3 and the
+construction of the face and node trees. Each iteration starts with a fresh 16×16
+or 50×50 patch. The setup and cleanup run outside the timed region.
+
+```bash
+dotnet run -c Release --project benchmarks/BulletSharp.SoftBody.Benchmarks -- --filter "*TopologyBenchmarks*" --job short --inProcess
+```
+
+The `--verify` check also casts 600 rays directly against the cloth after building
+its face tree. All rays must hit without allocating. Deep trees can exceed the
+64-entry local traversal buffer and require a larger array.

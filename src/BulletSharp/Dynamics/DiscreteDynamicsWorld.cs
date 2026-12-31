@@ -427,8 +427,7 @@ public class DiscreteDynamicsWorld : DynamicsWorld
 
         // btSortConstraintOnIslandPredicate: sort by island id
         // (btAlignedObjectArray::quickSort; equal keys must permute exactly like native Bullet)
-        BtQuickSort.QuickSort(sortedConstraints, static (lhs, rhs) =>
-            ConstraintIslandId.GetConstraintIslandId(lhs).CompareTo(ConstraintIslandId.GetConstraintIslandId(rhs)));
+        BtQuickSort.QuickSort<TypedConstraint, ConstraintIslandId>(sortedConstraints);
 
         solverIslandCallback.Setup(solverInfo, sortedConstraints, sortedConstraints.Count, dispatcherInfo.debugDraw);
         constraintSolver.PrepareSolve(NumCollisionObjects, Dispatcher.NumManifolds);

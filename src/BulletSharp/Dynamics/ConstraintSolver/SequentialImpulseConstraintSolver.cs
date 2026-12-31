@@ -136,7 +136,7 @@ public class SequentialImpulseConstraintSolver : ConstraintSolver
     private static void EnsureIntPool(ref int[] pool, int size)
     {
         if (pool.Length < size)
-            pool = new int[size];
+            pool = new int[System.Math.Max(size, pool.Length * 2)];
     }
 
     /// <summary>btSequentialImpulseConstraintSolver::initSolverBody</summary>

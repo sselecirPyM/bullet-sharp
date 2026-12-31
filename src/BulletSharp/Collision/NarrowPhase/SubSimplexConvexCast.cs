@@ -54,7 +54,10 @@ public class SubSimplexConvexCast : ConvexCast
         // Take the relative motion
         Vector3 r = linVelA - linVelB;
 
-        Vector3 supVertexA = fromA * convexA.LocalGetSupportingVertex(-r * fromA.Basis);
+        // Ray queries cast a zero-radius sphere. Its support in every direction
+        // is the current origin. Derived shapes may override the support map.
+        bool isPoint = convexA.GetType() == typeof(SphereShape) && ((SphereShape)convexA).Radius == 0;
+        Vector3 supVertexA = isPoint ? fromA.Origin : fromA * convexA.LocalGetSupportingVertex(-r * fromA.Basis);
         Vector3 supVertexB = fromB * convexB.LocalGetSupportingVertex(r * fromB.Basis);
         Vector3 v = supVertexA - supVertexB;
         int maxIter = SubSimplexCastMaxIterations;
@@ -65,7 +68,8 @@ public class SubSimplexConvexCast : ConvexCast
 
         while (dist2 > SubSimplexCastEpsilon && maxIter-- != 0)
         {
-            supVertexA = interpolatedTransA * convexA.LocalGetSupportingVertex(-v * interpolatedTransA.Basis);
+            supVertexA = isPoint ? interpolatedTransA.Origin
+                : interpolatedTransA * convexA.LocalGetSupportingVertex(-v * interpolatedTransA.Basis);
             supVertexB = interpolatedTransB * convexB.LocalGetSupportingVertex(v * interpolatedTransB.Basis);
             Vector3 w = supVertexA - supVertexB;
 
@@ -87,9 +91,6 @@ public class SubSimplexConvexCast : ConvexCast
                 // Interpolate to the next lambda: x = s + lambda * r
                 interpolatedTransA.Origin = fromA.Origin.Lerp(toA.Origin, lambda);
                 interpolatedTransB.Origin = fromB.Origin.Lerp(toB.Origin, lambda);
-                // check next line
-                w = supVertexA - supVertexB;
-
                 n = v;
             }
             // As in regular GJK, only add the vertex if it isn't (approximately) in the simplex, otherwise it causes division by zero/NaN

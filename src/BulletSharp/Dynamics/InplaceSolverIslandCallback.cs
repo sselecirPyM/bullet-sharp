@@ -1,10 +1,13 @@
-using BulletSharp.Math;
+using System.Runtime.InteropServices;
 
 namespace BulletSharp;
 
 /// <summary>btGetConstraintIslandId</summary>
-internal static class ConstraintIslandId
+internal readonly struct ConstraintIslandId : IBtLessComparer<TypedConstraint>
 {
+    public bool Less(in TypedConstraint a, in TypedConstraint b) =>
+        GetConstraintIslandId(a) < GetConstraintIslandId(b);
+
     public static int GetConstraintIslandId(TypedConstraint lhs)
     {
         CollisionObject rcolObj0 = lhs.rigidBodyA;
@@ -24,6 +27,7 @@ internal sealed class InplaceSolverIslandCallback : ISimulationIslandCallback
     internal ConstraintSolver solver;
     internal List<TypedConstraint> sortedConstraints;
     internal int numConstraints;
+    private int nextConstraint;
     internal IDebugDraw debugDrawer;
     internal Dispatcher dispatcher;
 
@@ -46,6 +50,7 @@ internal sealed class InplaceSolverIslandCallback : ISimulationIslandCallback
         this.solverInfo = solverInfo;
         this.sortedConstraints = sortedConstraints;
         this.numConstraints = numConstraints;
+        nextConstraint = 0;
         this.debugDrawer = debugDrawer;
         bodies.Clear();
         manifolds.Clear();
@@ -56,66 +61,47 @@ internal sealed class InplaceSolverIslandCallback : ISimulationIslandCallback
     public void ProcessIsland(List<CollisionObject> islandBodies, int numBodies,
         List<PersistentManifold> islandmanifold, int startManifoldIndex, int numManifolds, int islandId)
     {
-        // Assemble the manifold sub-list for this island (replaces the C++ pointer slice)
-        islandManifolds.Clear();
-        for (int i = 0; i < numManifolds; i++)
-            islandManifolds.Add(islandmanifold[startManifoldIndex + i]);
-
         if (islandId < 0)
         {
-            // No island splitting: all constraints/contact manifolds/bodies go directly to the solver
-        solver.SolveGroup(islandBodies, numBodies, islandManifolds, numManifolds,
-            sortedConstraints, numConstraints, solverInfo, debugDrawer, dispatcher);
+            // No island splitting. The caller already assembled the full manifold list.
+            solver.SolveGroup(islandBodies, numBodies, islandmanifold, numManifolds,
+                sortedConstraints, numConstraints, solverInfo, debugDrawer, dispatcher);
+            return;
+        }
+
+        // Both islands and constraints are sorted by island id. Skip sleeping
+        // islands and consume each active island's contiguous range only once.
+        while (nextConstraint < numConstraints &&
+               ConstraintIslandId.GetConstraintIslandId(sortedConstraints[nextConstraint]) < islandId)
+            nextConstraint++;
+        int startConstraint = nextConstraint;
+        while (nextConstraint < numConstraints &&
+               ConstraintIslandId.GetConstraintIslandId(sortedConstraints[nextConstraint]) == islandId)
+            nextConstraint++;
+
+        ReadOnlySpan<TypedConstraint> jointRange = CollectionsMarshal.AsSpan(sortedConstraints)
+            .Slice(startConstraint, nextConstraint - startConstraint);
+        ReadOnlySpan<PersistentManifold> contactRange = numManifolds == 0
+            ? default
+            : CollectionsMarshal.AsSpan(islandmanifold).Slice(startManifoldIndex, numManifolds);
+
+        if (solverInfo.minimumSolverBatchSize <= 1)
+        {
+            islandManifolds.Clear();
+            islandManifolds.AddRange(contactRange);
+            islandConstraints.Clear();
+            islandConstraints.AddRange(jointRange);
+            solver.SolveGroup(islandBodies, numBodies, islandManifolds, numManifolds,
+                islandConstraints, jointRange.Length, solverInfo, debugDrawer, dispatcher);
         }
         else
         {
-            // Also add all non-contact constraints/joints of this island
-            int startConstraint = -1;
-            int numCurConstraints = 0;
-            int i;
-
-            // Find the first constraint of this island (sortedConstraints is sorted by island id)
-            for (i = 0; i < numConstraints; i++)
+            bodies.AddRange(islandBodies);
+            manifolds.AddRange(contactRange);
+            constraints.AddRange(jointRange);
+            if (constraints.Count + manifolds.Count > solverInfo.minimumSolverBatchSize)
             {
-                if (ConstraintIslandId.GetConstraintIslandId(sortedConstraints[i]) == islandId)
-                {
-                    startConstraint = i;
-                    break;
-                }
-            }
-            // Count the constraints of this island
-            if (startConstraint >= 0)
-            {
-                for (; i < numConstraints; i++)
-                {
-                    if (ConstraintIslandId.GetConstraintIslandId(sortedConstraints[i]) == islandId)
-                    {
-                        numCurConstraints++;
-                    }
-                }
-            }
-
-            if (solverInfo.minimumSolverBatchSize <= 1)
-            {
-                // Solve directly: build the constraint sub-list for this island
-                islandConstraints.Clear();
-                for (i = 0; i < numCurConstraints; i++)
-                    islandConstraints.Add(sortedConstraints[startConstraint + i]);
-                solver.SolveGroup(islandBodies, numBodies, islandManifolds, numManifolds,
-                    islandConstraints, numCurConstraints, solverInfo, debugDrawer, dispatcher);
-            }
-            else
-            {
-                for (i = 0; i < numBodies; i++)
-                    bodies.Add(islandBodies[i]);
-                for (i = 0; i < numManifolds; i++)
-                    manifolds.Add(islandManifolds[i]);
-                for (i = 0; i < numCurConstraints; i++)
-                    constraints.Add(sortedConstraints[startConstraint + i]);
-                if (constraints.Count + manifolds.Count > solverInfo.minimumSolverBatchSize)
-                {
-                    ProcessConstraints();
-                }
+                ProcessConstraints();
             }
         }
     }

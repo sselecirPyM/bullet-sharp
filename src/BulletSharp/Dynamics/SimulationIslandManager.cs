@@ -111,6 +111,11 @@ public class SimulationIslandManager
         return rcolObj0.islandTag1 >= 0 ? rcolObj0.islandTag1 : rcolObj1.islandTag1;
     }
 
+    private readonly struct IslandComparer : IBtLessComparer<PersistentManifold>
+    {
+        public bool Less(in PersistentManifold a, in PersistentManifold b) => GetIslandId(a) < GetIslandId(b);
+    }
+
     /// <summary>btSimulationIslandManager::buildIslands (updates sleeping state and collects each island's manifolds)</summary>
     public void BuildIslands(Dispatcher dispatcher, CollisionWorld collisionWorld)
     {
@@ -268,7 +273,7 @@ public class SimulationIslandManager
             {
                 // btPersistentManifoldSortPredicate: island id only
                 // (btAlignedObjectArray::quickSort)
-                BtQuickSort.QuickSort(islandmanifold, static (lhs, rhs) => GetIslandId(lhs).CompareTo(GetIslandId(rhs)));
+                BtQuickSort.QuickSort<PersistentManifold, IslandComparer>(islandmanifold);
             }
 
             // Process all active islands

@@ -808,6 +808,24 @@ public static partial class SoftBodyHelpers
         return CreateFromTriMeshCore(worldInfo, vertices, maxidx, triangles, ntriangles, randomizeConstraints);
     }
 
+    // Only store edges actually present in the mesh. Canonicalize the lookup
+    // key, but keep the orientation and order of the first occurrence.
+    private static void AppendUniqueLink(SoftBody body, HashSet<(int, int)> edges, int a, int b)
+    {
+        if (edges.Add(a < b ? (a, b) : (b, a)))
+            body.AppendLink(a, b);
+    }
+
+    private static void AppendTetraLinks(SoftBody body, HashSet<(int, int)> edges, int a, int b, int c, int d)
+    {
+        AppendUniqueLink(body, edges, a, b);
+        AppendUniqueLink(body, edges, b, c);
+        AppendUniqueLink(body, edges, c, a);
+        AppendUniqueLink(body, edges, a, d);
+        AppendUniqueLink(body, edges, b, d);
+        AppendUniqueLink(body, edges, c, d);
+    }
+
     private static SoftBody CreateFromTriMeshCore(
         SoftBodyWorldInfo worldInfo,
         IReadOnlyList<Vector3> vtx,
@@ -816,7 +834,7 @@ public static partial class SoftBodyHelpers
         int ntriangles,
         bool randomizeConstraints)
     {
-        var chks = new bool[maxidx * maxidx];
+        var edges = new HashSet<(int, int)>(ntriangles);
         var psb = new SoftBody(worldInfo, maxidx, vtx, null);
         int ni = ntriangles * 3;
         for (int i = 0; i < ni; i += 3)
@@ -824,18 +842,9 @@ public static partial class SoftBodyHelpers
             int idx0 = triangles[i];
             int idx1 = triangles[i + 1];
             int idx2 = triangles[i + 2];
-            for (int j = 2, k = 0; k < 3; j = k++)
-            {
-                int ij = j == 0 ? idx0 : (j == 1 ? idx1 : idx2);
-                int ik = k == 0 ? idx0 : (k == 1 ? idx1 : idx2);
-                int chk0 = ik * maxidx + ij;
-                if (!chks[chk0])
-                {
-                    chks[chk0] = true;
-                    chks[ij * maxidx + ik] = true;
-                    psb.AppendLink(ij, ik);
-                }
-            }
+            AppendUniqueLink(psb, edges, idx2, idx0);
+            AppendUniqueLink(psb, edges, idx0, idx1);
+            AppendUniqueLink(psb, edges, idx1, idx2);
             psb.AppendFace(idx0, idx1, idx2);
         }
 
@@ -944,6 +953,7 @@ public static partial class SoftBodyHelpers
             int ntetra = TryReadInt(eleSpan, ref posCursor);
             eleLineStart = NextLine(eleSpan, eleLineStart);
 
+            var edges = btetralinks ? new HashSet<(int, int)>(ntetra) : null;
             for (int i = 0; i < ntetra; ++i)
             {
                 posCursor = eleLineStart;
@@ -956,14 +966,7 @@ public static partial class SoftBodyHelpers
 
                 psb.AppendTetra(ni0, ni1, ni2, ni3);
                 if (btetralinks)
-                {
-                    psb.AppendLink(ni0, ni1, null, true);
-                    psb.AppendLink(ni1, ni2, null, true);
-                    psb.AppendLink(ni2, ni0, null, true);
-                    psb.AppendLink(ni0, ni3, null, true);
-                    psb.AppendLink(ni1, ni3, null, true);
-                    psb.AppendLink(ni2, ni3, null, true);
-                }
+                    AppendTetraLinks(psb, edges, ni0, ni1, ni2, ni3);
             }
         }
 
@@ -1047,16 +1050,12 @@ public static partial class SoftBodyHelpers
         }
 
         var psb = new SoftBody(worldInfo, nPoints, points, null);
+        var edges = new HashSet<(int, int)>(nTets);
         for (int i = 0; i < nTets; ++i)
         {
             var (ni0, ni1, ni2, ni3) = indices[i];
             psb.AppendTetra(ni0, ni1, ni2, ni3);
-            psb.AppendLink(ni0, ni1, null, true);
-            psb.AppendLink(ni1, ni2, null, true);
-            psb.AppendLink(ni2, ni0, null, true);
-            psb.AppendLink(ni0, ni3, null, true);
-            psb.AppendLink(ni1, ni3, null, true);
-            psb.AppendLink(ni2, ni3, null, true);
+            AppendTetraLinks(psb, edges, ni0, ni1, ni2, ni3);
         }
 
         GenerateBoundaryFaces(psb);

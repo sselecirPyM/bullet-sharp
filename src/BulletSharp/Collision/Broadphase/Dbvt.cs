@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics.X86;
 using BulletSharp.Math;
 
 namespace BulletSharp;
@@ -79,8 +80,7 @@ public struct DbvtVolume
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal readonly bool Contains(in DbvtVolume a) =>
-        mi.X <= a.mi.X && mi.Y <= a.mi.Y && mi.Z <= a.mi.Z &&
-        mx.X >= a.mx.X && mx.Y >= a.mx.Y && mx.Z >= a.mx.Z;
+        BoundsOrdered(in mi, in a.mi, in a.mx, in mx);
 
     // btDbvtAabbMm::Classify
     public readonly int Classify(Vector3 n, btScalar o, int s)
@@ -160,9 +160,25 @@ public struct DbvtVolume
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool Intersect(in DbvtVolume a, in DbvtVolume b) =>
-        a.mi.X <= b.mx.X && a.mx.X >= b.mi.X &&
-        a.mi.Y <= b.mx.Y && a.mx.Y >= b.mi.Y &&
-        a.mi.Z <= b.mx.Z && a.mx.Z >= b.mi.Z;
+        BoundsOrdered(in a.mi, in b.mx, in b.mi, in a.mx);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool BoundsOrdered(in Vector3 lo0, in Vector3 hi0, in Vector3 lo1, in Vector3 hi1)
+    {
+#if !BT_USE_DOUBLE_PRECISION
+        if (Sse.IsSupported)
+        {
+            // Ordered comparisons keep NaN behavior identical to the scalar test.
+            // The fourth lane is padding and never participates in a bounds test.
+            var first = Sse.CompareLessThanOrEqual(BtSimd.LoadReadonly(in lo0), BtSimd.LoadReadonly(in hi0));
+            var second = Sse.CompareLessThanOrEqual(BtSimd.LoadReadonly(in lo1), BtSimd.LoadReadonly(in hi1));
+            return (Sse.MoveMask(Sse.And(first, second)) & 7) == 7;
+        }
+#endif
+        return lo0.X <= hi0.X && lo1.X <= hi1.X &&
+               lo0.Y <= hi0.Y && lo1.Y <= hi1.Y &&
+               lo0.Z <= hi0.Z && lo1.Z <= hi1.Z;
+    }
 
     // Intersect(a, point)
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -220,9 +236,15 @@ public struct DbvtVolume
 /// </summary>
 public class DbvtNode
 {
+    [InlineArray(2)]
+    internal struct Children
+    {
+        private DbvtNode first;
+    }
+
     internal DbvtVolume volume;
     internal DbvtNode parent;
-    internal readonly DbvtNode[] childs = new DbvtNode[2];
+    internal Children childs;
     internal object data;
     internal int dataAsInt;
     // Replaces the pointer address comparison (p > n in sort()) used by optimizeIncremental in C++
@@ -391,7 +413,7 @@ public class Dbvt
             {
                 do
                 {
-                    DbvtNode[] c = root.childs;
+                    ref var c = ref root.childs;
                     root = c[DbvtVolume.Select(in leaf.volume, in c[0].volume, in c[1].volume)];
                 } while (!root.IsLeaf);
             }
@@ -408,7 +430,7 @@ public class Dbvt
                 {
                     if (!prev.volume.Contains(in node.volume))
                     {
-                        DbvtNode[] pc = prev.childs;
+                        ref var pc = ref prev.childs;
                         DbvtVolume.Merge(in pc[0].volume, in pc[1].volume, out prev.volume);
                     }
                     else
@@ -448,7 +470,7 @@ public class Dbvt
             while (prev != null)
             {
                 DbvtVolume pb = prev.volume;
-                DbvtNode[] pc = prev.childs;
+                ref var pc = ref prev.childs;
                 DbvtVolume.Merge(in pc[0].volume, in pc[1].volume, out prev.volume);
                 if (DbvtVolume.NotEqual(in pb, in prev.volume))
                 {
@@ -694,7 +716,7 @@ public class Dbvt
                 uint bit = 0;
                 while (node.IsInternal)
                 {
-                    node = SortNode(node).childs[(opath >> (int)bit) & 1];
+                    node = SortNode(node).childs[(int)((opath >> (int)bit) & 1)];
                     bit = (bit + 1) & (sizeof(uint) * 8 - 1);
                 }
                 Update(node);
@@ -970,66 +992,71 @@ public class Dbvt
         }
     }
 
-    // Specialized collideTTpersistentStack traversal when the second node is known to be a
-    // leaf (DbvtBroadphase.SetAabb / setAabbForceUpdate): same LIFO push/pop order as the
-    // generic version, but with a plain node array and no (a, b) node-pair bookkeeping.
+    // Reentrant queries use a local buffer of GC-tracked references. Spill to
+    // the heap only if the tree is deeper than the inline buffer.
+    [InlineArray(SimpleStackSize)]
+    private struct LocalStack
+    {
+        private DbvtNode first;
+    }
+
+    private static DbvtNode[] GrowStack(ReadOnlySpan<DbvtNode> stack)
+    {
+        var larger = new DbvtNode[stack.Length * 2];
+        stack.CopyTo(larger);
+        return larger;
+    }
+
+    // Visit child 1 immediately and defer only child 0. This preserves the
+    // original LIFO traversal and halves the number of stack writes.
     public void CollideLeaf(DbvtNode root, DbvtNode leaf, ICollide policy)
     {
-        if (root != null && leaf != null)
+        if (leaf == null)
+            return;
+
+        int depth = 0;
+        Span<DbvtNode> stack = leafStack;
+        DbvtNode node = root;
+        while (node != null)
         {
-            int depth = 1;
-            int treshold = SimpleStackSize - 2;
-            DbvtNode[] stack = leafStack;
-            stack[0] = root;
-            do
+            if (node != leaf && DbvtVolume.Intersect(in node.volume, in leaf.volume))
             {
-                DbvtNode n = stack[--depth];
-                if (n != leaf && DbvtVolume.Intersect(in n.volume, in leaf.volume))
+                if (node.IsInternal)
                 {
-                    if (n.IsInternal)
-                    {
-                        if (depth > treshold)
-                        {
-                            int newSize = stack.Length * 2;
-                            Array.Resize(ref stack, newSize);
-                            leafStack = stack;
-                            treshold = newSize - 2;
-                        }
-                        stack[depth++] = n.childs[0];
-                        stack[depth++] = n.childs[1];
-                    }
-                    else
-                    {
-                        policy.Process(n, leaf);
-                    }
+                    if (depth == stack.Length)
+                        stack = leafStack = GrowStack(stack);
+                    stack[depth++] = node.childs[0];
+                    node = node.childs[1];
+                    continue;
                 }
-            } while (depth != 0);
+                policy.Process(node, leaf);
+            }
+            node = depth == 0 ? null : stack[--depth];
         }
     }
 
     // btDbvt::collideTV
     public void CollideTV(DbvtNode root, DbvtVolume volume, ICollide policy)
     {
-        if (root != null)
+        LocalStack buffer = default;
+        Span<DbvtNode> stack = buffer;
+        int depth = 0;
+        DbvtNode node = root;
+        while (node != null)
         {
-            var stack = new List<DbvtNode>(SimpleStackSize) { root };
-            do
+            if (DbvtVolume.Intersect(in node.volume, in volume))
             {
-                DbvtNode n = stack[stack.Count - 1];
-                stack.RemoveAt(stack.Count - 1);
-                if (DbvtVolume.Intersect(n.volume, volume))
+                if (node.IsInternal)
                 {
-                    if (n.IsInternal)
-                    {
-                        stack.Add(n.childs[0]);
-                        stack.Add(n.childs[1]);
-                    }
-                    else
-                    {
-                        policy.Process(n);
-                    }
+                    if (depth == stack.Length)
+                        stack = GrowStack(stack);
+                    stack[depth++] = node.childs[0];
+                    node = node.childs[1];
+                    continue;
                 }
-            } while (stack.Count > 0);
+                policy.Process(node);
+            }
+            node = depth == 0 ? null : stack[--depth];
         }
     }
 
@@ -1067,41 +1094,40 @@ public class Dbvt
     {
         if (root != null)
         {
-            int depth = 1;
-            int treshold = DoubleStackSize - 2;
-            DbvtNode[] stack = rayStack;
-            int signX = signs[0], signY = signs[1], signZ = signs[2];
-            stack[0] = root;
-            do
+            RayTestCore(root, rayFrom, rayDirectionInverse, signs[0], signs[1], signs[2],
+                lambdaMax, aabbMin, aabbMax, policy, rayStack, this);
+        }
+    }
+
+    private static void RayTestCore(DbvtNode node, in Vector3 rayFrom, in Vector3 rayDirectionInverse,
+        int signX, int signY, int signZ, btScalar lambdaMax, in Vector3 aabbMin, in Vector3 aabbMax,
+        ICollide policy, Span<DbvtNode> stack, Dbvt owner)
+    {
+        int depth = 0;
+        while (node != null)
+        {
+            Vector3 bounds0 = node.volume.mi - aabbMax;
+            Vector3 bounds1 = node.volume.mx - aabbMin;
+            btScalar tmin = 1;
+            if (AabbUtil.RayAabb2(rayFrom, rayDirectionInverse, signX, signY, signZ,
+                bounds0, bounds1, ref tmin, 0, lambdaMax))
             {
-                DbvtNode node = stack[--depth];
-                Vector3 bounds0 = node.volume.mi - aabbMax;
-                Vector3 bounds1 = node.volume.mx - aabbMin;
-                btScalar tmin = 1;
-                btScalar lambdaMin = 0;
-                bool result1 = AabbUtil.RayAabb2(rayFrom, rayDirectionInverse,
-                    signX, signY, signZ, bounds0, bounds1,
-                    ref tmin, lambdaMin, lambdaMax);
-                if (result1)
+                if (node.IsInternal)
                 {
-                    if (node.IsInternal)
+                    if (depth == stack.Length)
                     {
-                        if (depth > treshold)
-                        {
-                            int newSize = stack.Length * 2;
-                            Array.Resize(ref stack, newSize);
-                            rayStack = stack;
-                            treshold = newSize - 2;
-                        }
-                        stack[depth++] = node.childs[0];
-                        stack[depth++] = node.childs[1];
+                        DbvtNode[] larger = GrowStack(stack);
+                        if (owner != null)
+                            owner.rayStack = larger;
+                        stack = larger;
                     }
-                    else
-                    {
-                        policy.Process(node);
-                    }
+                    stack[depth++] = node.childs[0];
+                    node = node.childs[1];
+                    continue;
                 }
-            } while (depth != 0);
+                policy.Process(node);
+            }
+            node = depth == 0 ? null : stack[--depth];
         }
     }
 
@@ -1124,39 +1150,9 @@ public class Dbvt
 
             btScalar lambdaMax = rayDir.Dot(rayTo - rayFrom);
 
-            int depth = 1;
-            int treshold = DoubleStackSize - 2;
-            DbvtNode[] stack = new DbvtNode[DoubleStackSize];
-            stack[0] = root;
-            do
-            {
-                DbvtNode node = stack[--depth];
-                Vector3 bounds0 = node.volume.mi;
-                Vector3 bounds1 = node.volume.mx;
-                btScalar tmin = 1;
-                btScalar lambdaMin = 0;
-                bool result1 = AabbUtil.RayAabb2(rayFrom, rayDirectionInverse,
-                    signX, signY, signZ, bounds0, bounds1,
-                    ref tmin, lambdaMin, lambdaMax);
-                if (result1)
-                {
-                    if (node.IsInternal)
-                    {
-                        if (depth > treshold)
-                        {
-                            int newSize = stack.Length * 2;
-                            Array.Resize(ref stack, newSize);
-                            treshold = newSize - 2;
-                        }
-                        stack[depth++] = node.childs[0];
-                        stack[depth++] = node.childs[1];
-                    }
-                    else
-                    {
-                        policy.Process(node);
-                    }
-                }
-            } while (depth != 0);
+            LocalStack buffer = default;
+            RayTestCore(root, rayFrom, rayDirectionInverse, signX, signY, signZ,
+                lambdaMax, Vector3.Zero, Vector3.Zero, policy, buffer, null);
         }
     }
 }

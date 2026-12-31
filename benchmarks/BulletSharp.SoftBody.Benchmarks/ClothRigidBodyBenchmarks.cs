@@ -89,12 +89,32 @@ public class ClothRigidBodyBenchmarks
             }
             long clothRigidBytes = GC.GetAllocatedBytesForCurrentThread() - beforeClothRigid;
 
+            // The first ray builds the face tree. Subsequent queries reuse it.
+            Vector3 from = new(0, 10, 0), to = new(0, -1, 0);
+            sRayCast hit = default;
+            bench.clothWithSphere.RayFaceTest(in from, in to, ref hit);
+            int hits = 0;
+            long beforeRays = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < measuredSteps; i++)
+            {
+                if (bench.clothWithSphere.RayFaceTest(in from, in to, ref hit))
+                    hits++;
+            }
+            long rayBytes = GC.GetAllocatedBytesForCurrentThread() - beforeRays;
+
             btScalar sphereY = bench.sphereBody.WorldTransform.M42;
             btScalar centerY = bench.clothWithSphere.Nodes[40].Position.Y;
             Console.WriteLine($"ClothOnlyStep           : {clothOnlyBytes} B total over {measuredSteps} steps ({(double)clothOnlyBytes / measuredSteps:F2} B/step)");
             Console.WriteLine($"ClothRigidCollisionStep : {clothRigidBytes} B total over {measuredSteps} steps ({(double)clothRigidBytes / measuredSteps:F2} B/step, centerY={centerY:F3}, sphereY={sphereY:F3}, rcontacts={bench.clothWithSphere.RContacts.Count})");
 
-            if (clothOnlyBytes != 0 || clothRigidBytes != 0)
+            Console.WriteLine($"Cloth face rays         : {rayBytes} B total over {measuredSteps} rays ({hits} hits)");
+            if (hits != measuredSteps)
+            {
+                Console.Error.WriteLine("FAIL: Expected each downward ray to hit the cloth.");
+                return 1;
+            }
+
+            if (clothOnlyBytes != 0 || clothRigidBytes != 0 || rayBytes != 0)
             {
                 Console.Error.WriteLine("FAIL: Unexpected steady-state managed heap allocations detected.");
                 return 1;

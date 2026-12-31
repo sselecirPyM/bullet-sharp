@@ -11,10 +11,6 @@ public class BoxBoxCollisionAlgorithm : ActivatingCollisionAlgorithm
     internal bool ownManifold;
     internal PersistentManifold manifoldPtr;
 
-    // Reused detector and input (stack objects in C++ processCollision; here cached per collision pair)
-    private DiscreteCollisionDetectorInterface.ClosestPointInput input;
-    private BoxBoxDetector detector;
-
     public BoxBoxCollisionAlgorithm(ConstructionInfo ci)
         : base(ci)
     {
@@ -49,14 +45,8 @@ public class BoxBoxCollisionAlgorithm : ActivatingCollisionAlgorithm
         // Report contact points; internally they are persisted and reduced
         resultOut.SetPersistentManifold(manifoldPtr);
 
-        input ??= new DiscreteCollisionDetectorInterface.ClosestPointInput();
-        input.MaximumDistanceSquared = BtMath.BtLargeFloat;
-        input.transformA = body0Wrap.WorldTransformInternal;
-        input.transformB = body1Wrap.WorldTransformInternal;
-
-        if (detector == null || detector.box1 != box0 || detector.box2 != box1)
-            detector = new BoxBoxDetector(box0, box1);
-        detector.GetClosestPoints(input, resultOut, dispatchInfo.DebugDraw);
+        BoxBoxDetector.GetClosestPoints(box0, in body0Wrap.worldTransform,
+            box1, in body1Wrap.worldTransform, resultOut);
 
         // refreshContactPoints is only needed when using persistent contacts; otherwise all points are new
         if (ownManifold)

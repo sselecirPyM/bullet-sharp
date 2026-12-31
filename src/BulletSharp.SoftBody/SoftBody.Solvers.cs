@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using BulletSharp.Math;
 
 namespace BulletSharp.SoftBody;
@@ -51,9 +52,8 @@ public partial class SoftBody
         // Prepare links
         int i, ni;
 
-        for (i = 0, ni = links.Count; i < ni; ++i)
+        foreach (Link l in CollectionsMarshal.AsSpan(links))
         {
-            Link l = links[i];
             l.c3 = l.n[1].q - l.n[0].q;
             l.c2 = 1 / (l.c3.LengthSquared() * l.c0);
         }
@@ -261,9 +261,8 @@ public partial class SoftBody
 
     public static void PSolve_Links(SoftBody psb, btScalar kst, btScalar ti)
     {
-        for (int i = 0, ni = psb.links.Count; i < ni; ++i)
+        foreach (Link l in CollectionsMarshal.AsSpan(psb.links))
         {
-            Link l = psb.links[i];
             if (l.c0 > 0)
             {
                 Node a = l.n[0];
@@ -282,9 +281,8 @@ public partial class SoftBody
 
     public static void VSolve_Links(SoftBody psb, btScalar kst)
     {
-        for (int i = 0, ni = psb.links.Count; i < ni; ++i)
+        foreach (Link l in CollectionsMarshal.AsSpan(psb.links))
         {
-            Link l = psb.links[i];
             Node[] n = l.n;
             btScalar j = -Vector3.Dot(l.c3, n[0].v - n[1].v) * l.c2 * kst;
             n[0].v += l.c3 * (j * n[0].im);

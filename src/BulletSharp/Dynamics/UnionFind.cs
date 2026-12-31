@@ -16,6 +16,11 @@ internal class UnionFind
     private UnionFindElement[] elements = [];
     private int count;
 
+    private readonly struct IslandComparer : IBtLessComparer<UnionFindElement>
+    {
+        public bool Less(in UnionFindElement a, in UnionFindElement b) => a.Id < b.Id;
+    }
+
     /// <summary>btUnionFind::sortIslands (sorts by island id for island traversal; modifies internal contents)</summary>
     public void SortIslands()
     {
@@ -26,7 +31,7 @@ internal class UnionFind
         }
 
         // Sort by id (C++ quickSort(btUnionFindElementSortPredicate))
-        BtQuickSort.QuickSort(elements, count, static (a, b) => a.Id.CompareTo(b.Id));
+        BtQuickSort.QuickSort<UnionFindElement, IslandComparer>(elements, count);
     }
 
     /// <summary>btUnionFind::reset</summary>

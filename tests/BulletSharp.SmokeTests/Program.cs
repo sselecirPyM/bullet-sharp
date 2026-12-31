@@ -57,6 +57,29 @@ RigidBody AddBody(DiscreteDynamicsWorld world, CollisionShape shape, btScalar ma
     return body;
 }
 
+// Equal bounds build a deep right spine, exercising both local and persistent
+// stack growth. The original LIFO traversal visits the newest leaf first.
+{
+    var tree = new Dbvt();
+    var bounds = DbvtVolume.FromCR(Vector3.Zero, 1);
+    const int count = 150;
+    for (int i = 0; i < count; ++i)
+        tree.Insert(bounds, i);
+
+    var visits = new LeafVisits();
+    var expected = Enumerable.Range(0, count).Reverse();
+    tree.CollideTV(tree.Root, bounds, visits);
+    Check("Deep DBVT volume query order", visits.Ids.SequenceEqual(expected));
+    visits.Ids.Clear();
+    Vector3 from = new(0, 2, 0), to = new(0, -2, 0);
+    Dbvt.RayTest(tree.Root, from, to, visits);
+    Check("Deep DBVT static ray order", visits.Ids.SequenceEqual(expected));
+    visits.Ids.Clear();
+    tree.RayTestInternal(tree.Root, from, to, new Vector3(BtMath.BtLargeFloat, -1, BtMath.BtLargeFloat),
+        [0, 1, 0], 4, Vector3.Zero, Vector3.Zero, visits);
+    Check("Deep DBVT persistent ray order", visits.Ids.SequenceEqual(expected));
+}
+
 // ---------- Test 1: sphere falls onto the ground and settles ----------
 {
     var world = CreateWorld(out _, out _);
@@ -339,6 +362,25 @@ var d10 = new Vector3(10, 0, 0);
     PrintPos("S3", "B", b);
     Check("S3 world-anchored 6dof: B pulled back to creation position", Near(b.WorldTransform, 0, 3, 0, (btScalar)0.5), $"B={b.WorldTransform.M41},{b.WorldTransform.M42},{b.WorldTransform.M43}");
     world.Dispose();
+}
+
+// Insert joints in reverse order, with a sleeping island between active ones.
+foreach (int batchSize in new[] { 1, 128 })
+{
+    using var world = CreateWorldNoGravity();
+    world.SolverInfo.MinimumSolverBatchSize = batchSize;
+    var pairs = Enumerable.Range(0, 3).Select(i => (
+        A: AddBox(world, 1, new Vector3(0, i * 5, 0)),
+        B: AddBox(world, 1, new Vector3(3, i * 5, 0)))).ToArray();
+    foreach (var (a, b) in pairs.Reverse())
+        world.AddConstraint(new Point2PointConstraint(a, b, Vector3.UnitX, -Vector3.UnitX));
+    pairs[1].A.ForceActivationState(ActivationState.IslandSleeping);
+    pairs[1].B.ForceActivationState(ActivationState.IslandSleeping);
+    StepWorld(world, 10);
+    Check($"Active islands on either side of a sleeping joint (batch {batchSize})",
+        pairs[0].A.WorldTransform.M41 > (btScalar)0.3 &&
+        pairs[1].A.WorldTransform.M41 == 0 &&
+        pairs[2].A.WorldTransform.M41 > (btScalar)0.3);
 }
 
 // ---------- S4: p2p constraint, teleport both bodies together → should follow ----------
@@ -816,6 +858,43 @@ btScalar AvgNodeY(SoftBody body)
     world.Dispose();
 }
 
+// Shortest paths on a cycle with a duplicate edge, a tail and an isolated node.
+foreach (int distance in new[] { 2, 3 })
+{
+    using var info = new SoftBodyWorldInfo();
+    using var body = new SoftBody(info, 7, null, null);
+    foreach (var (a, b) in new[] { (0, 3), (0, 1), (1, 2), (3, 2), (2, 4), (4, 5), (3, 0) })
+        body.AppendLink(a, b);
+    int original = body.Links.Count;
+    var material = body.AppendMaterial();
+    int added = body.GenerateBendingConstraints(distance, material);
+    (int, int)[] expected = distance == 2
+        ? [(2, 0), (3, 1), (4, 1), (5, 2), (4, 3)]
+        : [(4, 0), (5, 1), (5, 3)];
+    var bending = body.Links.Skip(original);
+    Check($"Bending links at distance {distance} preserve solver order",
+        added == expected.Length &&
+        bending.All(l => l.IsBending == 1 && l.Material == material) &&
+        bending.Select(l => (l.Nodes[0].Index, l.Nodes[1].Index)).SequenceEqual(expected));
+}
+
+{
+    using var info = new SoftBodyWorldInfo();
+    Vector3[] vertices = [Vector3.Zero, Vector3.UnitX, Vector3.UnitY, -Vector3.UnitY, Vector3.UnitZ,
+        Vector3.One, new(4, 0, 0), new(4, 1, 0), new(4, 0, 1)];
+    int[] triangles = [0, 1, 2, 1, 0, 3, 0, 1, 4, 2, 1, 5, 6, 7, 8];
+    using var mesh = SoftBodyHelpers.CreateFromTriMesh(info, vertices, triangles, false);
+    (int, int)[] edges = [(2, 0), (0, 1), (1, 2), (3, 1), (0, 3), (4, 0), (1, 4),
+        (5, 2), (1, 5), (8, 6), (6, 7), (7, 8)];
+    Check("Triangle edges keep their first orientation and insertion order",
+        mesh.Links.Select(l => (l.Nodes[0].Index, l.Nodes[1].Index)).SequenceEqual(edges));
+    mesh.InitializeFaceTree();
+    static string FaceOrder(DbvtNode n) => n.IsLeaf ? ((Face)n.Data).Index.ToString()
+        : $"({FaceOrder(n.Child0)},{FaceOrder(n.Child1)})";
+    Check("Non-manifold shared edge and disconnected face preserve tree pairing",
+        FaceOrder(mesh.FDbvt.Root) == "((((0,1),2),3),4)");
+}
+
 // ---------- T7.1 Scene 2a: CreatePatch 4 corners fixed catching falling rigid sphere ----------
 {
     var world = CreateSoftWorld();
@@ -851,7 +930,7 @@ btScalar AvgNodeY(SoftBody body)
     btScalar sphereY = sphere.WorldTransform.M42;
 
     Check("T7.1 Patch bending constraints & fixed corners",
-        bendingCount > 0 && cornerErr < (btScalar)1e-4, $"cornerErr={cornerErr}");
+        bendingCount == 462 && cornerErr < (btScalar)1e-4, $"cornerErr={cornerErr}");
     Check("T7.1 Patch catches falling sphere above ground",
         centerY < (btScalar)5.9 && centerY > (btScalar)2.0 &&
         sphereY > (btScalar)3.0 && sphereY < (btScalar)7.0 &&
@@ -1176,6 +1255,9 @@ btScalar AvgNodeY(SoftBody body)
         BtMath.Abs(softHit.Fraction - (btScalar)(1.0 / 3.0)) < (btScalar)0.02,
         $"feat={softHit.Feature}, idx={softHit.Index}, frac={softHit.Fraction}");
 
+    Check("A missed face ray does not return a previous hit",
+        !cloth.RayFaceTest(in rayOutsideSoft, in rayOutsideSoftEnd, ref softHit) && softHit.Index == -1);
+
     world.RemoveCollisionObject(cloth);
     var cbPenetrateAfterRemove = new ClosestRayResultCallback(rayTop, rayBot);
     world.RayTest(rayTop, rayBot, cbPenetrateAfterRemove);
@@ -1189,6 +1271,12 @@ btScalar AvgNodeY(SoftBody body)
 Console.WriteLine();
 Console.WriteLine($"Passed {passed}, Failed {failed}");
 return failed == 0 ? 0 : 1;
+
+sealed class LeafVisits : Dbvt.ICollide
+{
+    public readonly List<int> Ids = new();
+    public override void Process(DbvtNode leaf) => Ids.Add(leaf.DataAsInt);
+}
 
 file sealed class Phase3RecordingSoftBodySolver : SoftBodySolver
 {

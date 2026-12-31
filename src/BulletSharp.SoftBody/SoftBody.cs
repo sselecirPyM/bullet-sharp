@@ -1205,118 +1205,72 @@ public partial class SoftBody : CollisionObject
 
     public int GenerateBendingConstraints(int distance, Material mat = null)
     {
-        if (distance > 1)
+        int n = nodes.Count;
+        if (distance <= 1 || distance >= n || links.Count == 0)
+            return 0;
+
+        // Snapshot the undirected graph before adding any bending links. Each node's
+        // neighbors occupy a contiguous slice, even when the input has parallel edges.
+        var offsets = new int[n + 1];
+        foreach (Link link in links)
         {
-            // Build graph
-            int n = nodes.Count;
-            const uint inf = (~0u) >> 1;
-            uint[] adj = new uint[n * n];
-
-            for (int j = 0; j < n; ++j)
-            {
-                for (int i = 0; i < n; ++i)
-                {
-                    if (i != j)
-                    {
-                        adj[j * n + i] = adj[i * n + j] = inf;
-                    }
-                    else
-                    {
-                        adj[j * n + i] = adj[i * n + j] = 0;
-                    }
-                }
-            }
-            for (int i = 0; i < links.Count; ++i)
-            {
-                int ia = links[i].n[0].index;
-                int ib = links[i].n[1].index;
-                adj[ib * n + ia] = 1;
-                adj[ia * n + ib] = 1;
-            }
-
-            // Special optimized case for distance == 2
-            if (distance == 2)
-            {
-                var nodeLinks = new List<int>[n];
-                for (int i = 0; i < n; ++i)
-                {
-                    nodeLinks[i] = new List<int>();
-                }
-
-                for (int i = 0; i < links.Count; ++i)
-                {
-                    int ia = links[i].n[0].index;
-                    int ib = links[i].n[1].index;
-                    if (!nodeLinks[ia].Contains(ib))
-                    {
-                        nodeLinks[ia].Add(ib);
-                    }
-                    if (!nodeLinks[ib].Contains(ia))
-                    {
-                        nodeLinks[ib].Add(ia);
-                    }
-                }
-
-                for (int ii = 0; ii < n; ++ii)
-                {
-                    int i = ii;
-                    List<int> linksI = nodeLinks[ii];
-                    for (int jj = 0; jj < linksI.Count; ++jj)
-                    {
-                        int k = linksI[jj];
-                        List<int> linksK = nodeLinks[k];
-                        for (int kk = 0; kk < linksK.Count; ++kk)
-                        {
-                            int j = linksK[kk];
-                            if (i != j)
-                            {
-                                uint sum = adj[k * n + i] + adj[j * n + k];
-                                Debug.Assert(sum == 2);
-                                if (adj[j * n + i] > sum)
-                                {
-                                    adj[j * n + i] = adj[i * n + j] = sum;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            else
-            {
-                // Generic Floyd's algorithm
-                for (int k = 0; k < n; ++k)
-                {
-                    for (int j = 0; j < n; ++j)
-                    {
-                        for (int i = j + 1; i < n; ++i)
-                        {
-                            uint sum = adj[k * n + i] + adj[j * n + k];
-                            if (adj[j * n + i] > sum)
-                            {
-                                adj[j * n + i] = adj[i * n + j] = sum;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Build links
-            int nlinks = 0;
-            for (int j = 0; j < n; ++j)
-            {
-                for (int i = j + 1; i < n; ++i)
-                {
-                    if (adj[j * n + i] == (uint)distance)
-                    {
-                        AppendLink(i, j, mat);
-                        links[links.Count - 1].bbending = 1;
-                        ++nlinks;
-                    }
-                }
-            }
-            return nlinks;
+            offsets[link.n[0].index]++;
+            offsets[link.n[1].index]++;
         }
-        return 0;
+        for (int i = 1; i <= n; i++)
+            offsets[i] += offsets[i - 1];
+
+        var neighbors = new int[offsets[n]];
+        foreach (Link link in links)
+        {
+            int a = link.n[0].index;
+            int b = link.n[1].index;
+            neighbors[--offsets[a]] = b;
+            neighbors[--offsets[b]] = a;
+        }
+
+        // A bounded breadth-first search finds exactly the requested shortest
+        // distance. Mark visits by source so small searches never clear an n-node array.
+        var visited = new int[n];
+        var queue = new int[n];
+        int originalCount = links.Count;
+        for (int source = 0; source < n - 1; source++)
+        {
+            int stamp = source + 1;
+            visited[source] = stamp;
+            queue[0] = source;
+            int head = 0, tail = 1;
+            for (int depth = 0; depth < distance && head < tail; depth++)
+            {
+                int end = tail;
+                while (head < end)
+                {
+                    int node = queue[head++];
+                    for (int k = offsets[node]; k < offsets[node + 1]; k++)
+                    {
+                        int next = neighbors[k];
+                        if (visited[next] == stamp)
+                            continue;
+                        visited[next] = stamp;
+                        queue[tail++] = next;
+                    }
+                }
+            }
+
+            // Preserve the native (lower index, higher index) traversal order.
+            // The position solver applies corrections in exactly this order.
+            Span<int> targets = queue.AsSpan(head, tail - head);
+            targets.Sort();
+            foreach (int target in targets)
+            {
+                if (target > source)
+                {
+                    AppendLink(target, source, mat);
+                    links[^1].bbending = 1;
+                }
+            }
+        }
+        return links.Count - originalCount;
     }
 
     public void RandomizeConstraints()

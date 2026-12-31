@@ -1,10 +1,11 @@
+using System.Runtime.InteropServices;
 using BulletSharp.Math;
 
 namespace BulletSharp;
 
 /// <summary>
 /// Ported from btBoxBoxDetector: Bullet's adaptation of the ODE box-box collision detection.
-/// dMatrix3 is expressed as a Span (stackalloc, row-major, row stride 4).
+/// dMatrix3 is a read-only view of the transform basis (row-major, row stride 4).
 /// </summary>
 public class BoxBoxDetector : DiscreteCollisionDetectorInterface
 {
@@ -34,34 +35,17 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
     }
 
     // ---------------- ODE matrix/vector helper functions ----------------
-    // dDOTpq(a,b,p,q) = a[0]*b[0] + a[p]*b[q] + a[2p]*b[2q]
 
     private static btScalar dDot(in Vector3 a, ReadOnlySpan<btScalar> b, int bi) =>
         a.X * b[bi] + a.Y * b[bi + 1] + a.Z * b[bi + 2];
 
-    /// <summary>dDOT41: b has stride 4, c has stride 1 (matrix column vector dot product)</summary>
-    private static btScalar dDot41(ReadOnlySpan<btScalar> b, int bi, in Vector3 c) =>
-        b[bi] * c.X + b[bi + 4] * c.Y + b[bi + 8] * c.Z;
-
-    /// <summary>dDOT41 (array-array version)</summary>
-    private static btScalar dDot41(ReadOnlySpan<btScalar> b, int bi, ReadOnlySpan<btScalar> c, int ci) =>
-        b[bi] * c[ci] + b[bi + 4] * c[ci + 1] + b[bi + 8] * c[ci + 2];
-
-    /// <summary>dDOT44: both operands have stride 4</summary>
-    private static btScalar dDot44(ReadOnlySpan<btScalar> a, int ai, ReadOnlySpan<btScalar> b, int bi) =>
-        a[ai] * b[bi] + a[ai + 4] * b[bi + 4] + a[ai + 8] * b[bi + 8];
+    // Matrix3x3 contains three padded Vector3 rows in ODE order.
+    private static ReadOnlySpan<btScalar> MatrixRows(in Matrix3x3 basis) =>
+        MemoryMarshal.Cast<Matrix3x3, btScalar>(new ReadOnlySpan<Matrix3x3>(in basis));
 
     /// <summary>dDOT14: a has stride 1, b has stride 4 (vector dot matrix column)</summary>
     private static btScalar dDot14(in Vector3 a, ReadOnlySpan<btScalar> b, int bi) =>
         a.X * b[bi] + a.Y * b[bi + 4] + a.Z * b[bi + 8];
-
-    /// <summary>dMULTIPLY1_331: A = B^T * C (B has row stride 4)</summary>
-    private static Vector3 Multiply1_331(ReadOnlySpan<btScalar> b, in Vector3 c) =>
-        new(dDot41(b, 0, in c), dDot41(b, 1, in c), dDot41(b, 2, in c));
-
-    /// <summary>dMULTIPLY0_331: A = B * C (B has row stride 4)</summary>
-    private static Vector3 Multiply0_331(ReadOnlySpan<btScalar> b, in Vector3 c) =>
-        new(dDot(in c, b, 0), dDot(in c, b, 4), dDot(in c, b, 8));
 
     /// <summary>dLineClosestApproach</summary>
     private static void LineClosestApproach(in Vector3 pa, in Vector3 ua, in Vector3 pb, in Vector3 ub,
@@ -254,8 +238,8 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
     /// returnCode: 1,2,3 = face of box2 intersects box1; 4,5,6 = face of box1
     /// intersects box2; 7..15 = edge-edge contact.
     /// </summary>
-    private static unsafe int DBoxBox2(in Vector3 p1, ReadOnlySpan<btScalar> r1, in Vector3 side1,
-        in Vector3 p2, ReadOnlySpan<btScalar> r2, in Vector3 side2,
+    private static unsafe int DBoxBox2(in Vector3 p1, in Matrix3x3 basis1, in Vector3 side1,
+        in Vector3 p2, in Matrix3x3 basis2, in Vector3 side2,
         out Vector3 normal, out btScalar depth, out int returnCode,
         int maxc, Result output)
     {
@@ -263,9 +247,9 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
         depth = 0;
         returnCode = 0;
 
+        ReadOnlySpan<btScalar> r1 = MatrixRows(in basis1);
+        ReadOnlySpan<btScalar> r2 = MatrixRows(in basis2);
         Vector3 normalC = Vector3.Zero;
-        ReadOnlySpan<btScalar> normalR = default; // points to a column of R1/R2
-        int normalROffset = 0;
         btScalar s, s2;
 
         if (Dump)
@@ -273,22 +257,21 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
 
         // vector from box1 center to box2 center, in the box1 frame
         Vector3 p = p2 - p1;
-        Vector3 pp = Multiply1_331(r1, in p); // pp = p relative to body1
+        Vector3 pp = p * basis1; // pp = p relative to body1
 
         // half side lengths
         Span<btScalar> a = stackalloc btScalar[3] { side1.X * (btScalar)0.5, side1.Y * (btScalar)0.5, side1.Z * (btScalar)0.5 };
         Span<btScalar> b = stackalloc btScalar[3] { side2.X * (btScalar)0.5, side2.Y * (btScalar)0.5, side2.Z * (btScalar)0.5 };
 
-        // Rij is R1'*R2, the relative rotation between R1 and R2
-        btScalar r11 = dDot44(r1, 0, r2, 0);
-        btScalar r12 = dDot44(r1, 0, r2, 1);
-        btScalar r13 = dDot44(r1, 0, r2, 2);
-        btScalar r21 = dDot44(r1, 1, r2, 0);
-        btScalar r22 = dDot44(r1, 1, r2, 1);
-        btScalar r23 = dDot44(r1, 1, r2, 2);
-        btScalar r31 = dDot44(r1, 2, r2, 0);
-        btScalar r32 = dDot44(r1, 2, r2, 1);
-        btScalar r33 = dDot44(r1, 2, r2, 2);
+        // R1' * R2, one row at a time. Each lane retains the original
+        // (x + y) + z dot-product order, including in the SIMD path.
+        Matrix3x3 relative = new(
+            basis2.Row0 * basis1.Row0.X + basis2.Row1 * basis1.Row1.X + basis2.Row2 * basis1.Row2.X,
+            basis2.Row0 * basis1.Row0.Y + basis2.Row1 * basis1.Row1.Y + basis2.Row2 * basis1.Row2.Y,
+            basis2.Row0 * basis1.Row0.Z + basis2.Row1 * basis1.Row1.Z + basis2.Row2 * basis1.Row2.Z);
+        btScalar r11 = relative.Row0.X, r12 = relative.Row0.Y, r13 = relative.Row0.Z;
+        btScalar r21 = relative.Row1.X, r22 = relative.Row1.Y, r23 = relative.Row1.Z;
+        btScalar r31 = relative.Row2.X, r32 = relative.Row2.Y, r33 = relative.Row2.Z;
 
         btScalar q11 = BtMath.Abs(r11);
         btScalar q12 = BtMath.Abs(r12);
@@ -304,8 +287,7 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
         //   if an axis separates the two boxes, return 0; otherwise compute the
         //   penetration depth s2 along that axis and record it if it is larger than
         //   the current best depth. The final normal is the axis with minimum depth.
-        // normalR points to a column of R1/R2; otherwise normalR is empty and
-        // normalC holds the normal relative to body1.
+        // Codes 1..6 select a basis column. Codes 7..15 use the edge normal normalC.
         // invertNormal indicates whether the normal sign should be flipped.
 
         if (Dump)
@@ -321,44 +303,44 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
             s2 = BtMath.Abs(expr1) - (a[0] + b[0] * q11 + b[1] * q12 + b[2] * q13);
             if (s2 > 0) return 0;
             if (Dump) Console.WriteLine($"DB FACE 1 s2={s2:E8}");
-            if (s2 > s) { s = s2; normalR = r1; normalROffset = 0; invertNormal = expr1 < 0 ? 1 : 0; code = 1; }
+            if (s2 > s) { s = s2; invertNormal = expr1 < 0 ? 1 : 0; code = 1; }
         }
         {
             btScalar expr1 = pp.Y;
             s2 = BtMath.Abs(expr1) - (a[1] + b[0] * q21 + b[1] * q22 + b[2] * q23);
             if (s2 > 0) return 0;
             if (Dump) Console.WriteLine($"DB FACE 2 s2={s2:E8}");
-            if (s2 > s) { s = s2; normalR = r1; normalROffset = 1; invertNormal = expr1 < 0 ? 1 : 0; code = 2; }
+            if (s2 > s) { s = s2; invertNormal = expr1 < 0 ? 1 : 0; code = 2; }
         }
         {
             btScalar expr1 = pp.Z;
             s2 = BtMath.Abs(expr1) - (a[2] + b[0] * q31 + b[1] * q32 + b[2] * q33);
             if (s2 > 0) return 0;
             if (Dump) Console.WriteLine($"DB FACE 3 s2={s2:E8}");
-            if (s2 > s) { s = s2; normalR = r1; normalROffset = 2; invertNormal = expr1 < 0 ? 1 : 0; code = 3; }
+            if (s2 > s) { s = s2; invertNormal = expr1 < 0 ? 1 : 0; code = 3; }
         }
 
         // separating axis = v1,v2,v3
         {
-            btScalar expr1 = dDot41(r2, 0, in p);
+            btScalar expr1 = basis2.TDotX(p);
             s2 = BtMath.Abs(expr1) - (a[0] * q11 + a[1] * q21 + a[2] * q31 + b[0]);
             if (s2 > 0) return 0;
             if (Dump) Console.WriteLine($"DB FACE 4 s2={s2:E8}");
-            if (s2 > s) { s = s2; normalR = r2; normalROffset = 0; invertNormal = expr1 < 0 ? 1 : 0; code = 4; }
+            if (s2 > s) { s = s2; invertNormal = expr1 < 0 ? 1 : 0; code = 4; }
         }
         {
-            btScalar expr1 = dDot41(r2, 1, in p);
+            btScalar expr1 = basis2.TDotY(p);
             s2 = BtMath.Abs(expr1) - (a[0] * q12 + a[1] * q22 + a[2] * q32 + b[1]);
             if (s2 > 0) return 0;
             if (Dump) Console.WriteLine($"DB FACE 5 s2={s2:E8}");
-            if (s2 > s) { s = s2; normalR = r2; normalROffset = 1; invertNormal = expr1 < 0 ? 1 : 0; code = 5; }
+            if (s2 > s) { s = s2; invertNormal = expr1 < 0 ? 1 : 0; code = 5; }
         }
         {
-            btScalar expr1 = dDot41(r2, 2, in p);
+            btScalar expr1 = basis2.TDotZ(p);
             s2 = BtMath.Abs(expr1) - (a[0] * q13 + a[1] * q23 + a[2] * q33 + b[2]);
             if (s2 > 0) return 0;
             if (Dump) Console.WriteLine($"DB FACE 6 s2={s2:E8}");
-            if (s2 > s) { s = s2; normalR = r2; normalROffset = 2; invertNormal = expr1 < 0 ? 1 : 0; code = 6; }
+            if (s2 > s) { s = s2; invertNormal = expr1 < 0 ? 1 : 0; code = 6; }
         }
 
         // note: cross-product axes need scaling when computing s. The normal
@@ -375,11 +357,10 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
 
         // inlined implementation of the cross-product-axis TST
         static bool EdgeTst(btScalar expr1, btScalar expr2, btScalar n1, btScalar n2, btScalar n3, int cc,
-            ref btScalar sRef, ref Vector3 normalCRef, ref ReadOnlySpan<btScalar> normalRRef, ref int invertNormalRef, ref int codeRef, out bool separated)
+            ref btScalar sRef, ref Vector3 normalCRef, ref int invertNormalRef, ref int codeRef)
         {
-            separated = false;
             btScalar s2 = BtMath.Abs(expr1) - expr2;
-            if (s2 > BtMath.SimdEpsilon) { separated = true; return false; }
+            if (s2 > BtMath.SimdEpsilon) return false;
             btScalar l = BtMath.Sqrt(n1 * n1 + n2 * n2 + n3 * n3);
             if (l > BtMath.SimdEpsilon)
             {
@@ -388,7 +369,6 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
                 if (s2 * FudgeFactor > sRef)
                 {
                     sRef = s2;
-                    normalRRef = default; // C++ TST: normalR = 0
                     normalCRef = new Vector3(n1 / l, n2 / l, n3 / l);
                     invertNormalRef = expr1 < 0 ? 1 : 0;
                     codeRef = cc;
@@ -399,48 +379,35 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
 
         // separating axis = u1 x (v1,v2,v3)
         if (!EdgeTst(pp.Z * r21 - pp.Y * r31, a[1] * q31 + a[2] * q21 + b[1] * q13 + b[2] * q12, 0, -r31, r21, 7,
-                ref s, ref normalC, ref normalR, ref invertNormal, ref code, out bool sep)) return 0;
-        if (sep) return 0;
+                ref s, ref normalC, ref invertNormal, ref code)) return 0;
         if (!EdgeTst(pp.Z * r22 - pp.Y * r32, a[1] * q32 + a[2] * q22 + b[0] * q13 + b[2] * q11, 0, -r32, r22, 8,
-                ref s, ref normalC, ref normalR, ref invertNormal, ref code, out sep)) return 0;
-        if (sep) return 0;
+                ref s, ref normalC, ref invertNormal, ref code)) return 0;
         if (!EdgeTst(pp.Z * r23 - pp.Y * r33, a[1] * q33 + a[2] * q23 + b[0] * q12 + b[1] * q11, 0, -r33, r23, 9,
-                ref s, ref normalC, ref normalR, ref invertNormal, ref code, out sep)) return 0;
-        if (sep) return 0;
+                ref s, ref normalC, ref invertNormal, ref code)) return 0;
 
         // separating axis = u2 x (v1,v2,v3)
         if (!EdgeTst(pp.X * r31 - pp.Z * r11, a[0] * q31 + a[2] * q11 + b[1] * q23 + b[2] * q22, r31, 0, -r11, 10,
-                ref s, ref normalC, ref normalR, ref invertNormal, ref code, out sep)) return 0;
-        if (sep) return 0;
+                ref s, ref normalC, ref invertNormal, ref code)) return 0;
         if (!EdgeTst(pp.X * r32 - pp.Z * r12, a[0] * q32 + a[2] * q12 + b[0] * q23 + b[2] * q21, r32, 0, -r12, 11,
-                ref s, ref normalC, ref normalR, ref invertNormal, ref code, out sep)) return 0;
-        if (sep) return 0;
+                ref s, ref normalC, ref invertNormal, ref code)) return 0;
         if (!EdgeTst(pp.X * r33 - pp.Z * r13, a[0] * q33 + a[2] * q13 + b[0] * q22 + b[1] * q21, r33, 0, -r13, 12,
-                ref s, ref normalC, ref normalR, ref invertNormal, ref code, out sep)) return 0;
-        if (sep) return 0;
+                ref s, ref normalC, ref invertNormal, ref code)) return 0;
 
         // separating axis = u3 x (v1,v2,v3)
         if (!EdgeTst(pp.Y * r11 - pp.X * r21, a[0] * q21 + a[1] * q11 + b[1] * q33 + b[2] * q32, -r21, r11, 0, 13,
-                ref s, ref normalC, ref normalR, ref invertNormal, ref code, out sep)) return 0;
-        if (sep) return 0;
+                ref s, ref normalC, ref invertNormal, ref code)) return 0;
         if (!EdgeTst(pp.Y * r12 - pp.X * r22, a[0] * q22 + a[1] * q12 + b[0] * q33 + b[2] * q31, -r22, r12, 0, 14,
-                ref s, ref normalC, ref normalR, ref invertNormal, ref code, out sep)) return 0;
-        if (sep) return 0;
+                ref s, ref normalC, ref invertNormal, ref code)) return 0;
         if (!EdgeTst(pp.Y * r13 - pp.X * r23, a[0] * q23 + a[1] * q13 + b[0] * q32 + b[1] * q31, -r23, r13, 0, 15,
-                ref s, ref normalC, ref normalR, ref invertNormal, ref code, out sep)) return 0;
-        if (sep) return 0;
+                ref s, ref normalC, ref invertNormal, ref code)) return 0;
 
         if (code == 0) return 0;
 
         // at this point the boxes interpenetrate; compute the normal in global coordinates
-        if (!normalR.IsEmpty)
-        {
-            normal = new Vector3(normalR[normalROffset], normalR[normalROffset + 4], normalR[normalROffset + 8]);
-        }
+        if (code <= 6)
+            normal = code <= 3 ? basis1.Column(code - 1) : basis2.Column(code - 4);
         else
-        {
-            normal = Multiply0_331(r1, normalC);
-        }
+            normal = basis1 * normalC;
         if (invertNormal != 0)
         {
             normal = -normal;
@@ -485,34 +452,16 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
         // a face intersects something (the separating axis is perpendicular to a
         // face). Define the reference face 'a' (the face whose normal is the axis)
         // and the incident face 'b' (the closest face of the other box).
-        // sa/sb are copies of the half side lengths (a stackalloc Span cannot be
-        // reassigned to an outer variable across blocks; the 3-element copy cost is negligible)
-        ReadOnlySpan<btScalar> ra, rb;
-        Vector3 paC, pbC;
-        Span<btScalar> sa = stackalloc btScalar[3];
-        Span<btScalar> sb = stackalloc btScalar[3];
-        if (code <= 3)
-        {
-            ra = r1;
-            rb = r2;
-            paC = p1;
-            pbC = p2;
-            a.CopyTo(sa);
-            b.CopyTo(sb);
-        }
-        else
-        {
-            ra = r2;
-            rb = r1;
-            paC = p2;
-            pbC = p1;
-            b.CopyTo(sa);
-            a.CopyTo(sb);
-        }
+        scoped ReadOnlySpan<btScalar> ra = code <= 3 ? r1 : r2;
+        scoped ReadOnlySpan<btScalar> rb = code <= 3 ? r2 : r1;
+        scoped ReadOnlySpan<btScalar> sa = code <= 3 ? a : b;
+        scoped ReadOnlySpan<btScalar> sb = code <= 3 ? b : a;
+        Vector3 paC = code <= 3 ? p1 : p2;
+        Vector3 pbC = code <= 3 ? p2 : p1;
 
         // nr = dot product of the reference-face normal with each axis of the incident box; anr = its absolute value
         Vector3 normal2 = code <= 3 ? normal : -normal;
-        Vector3 nr = Multiply1_331(rb, normal2);
+        Vector3 nr = code <= 3 ? normal2 * basis2 : normal2 * basis1;
         Vector3 anr = nr.Absolute();
 
         // find the largest component of anr: the incident-face normal. The other two
@@ -592,10 +541,14 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
         btScalar* quad = stackalloc btScalar[8];
         btScalar c1 = dDot14(in center, ra, code1);
         btScalar c2 = dDot14(in center, ra, code2);
-        btScalar m11 = dDot44(ra, code1, rb, a1);
-        btScalar m12 = dDot44(ra, code1, rb, a2);
-        btScalar m21 = dDot44(ra, code2, rb, a1);
-        btScalar m22 = dDot44(ra, code2, rb, a2);
+        // Swapping the reference and incident boxes transposes the rotation.
+        ReadOnlySpan<btScalar> rotation = MatrixRows(in relative);
+        int rowStride = code <= 3 ? 4 : 1;
+        int colStride = code <= 3 ? 1 : 4;
+        btScalar m11 = rotation[code1 * rowStride + a1 * colStride];
+        btScalar m12 = rotation[code1 * rowStride + a2 * colStride];
+        btScalar m21 = rotation[code2 * rowStride + a1 * colStride];
+        btScalar m22 = rotation[code2 * rowStride + a2 * colStride];
         {
             btScalar k1 = m11 * sb[a1];
             btScalar k2 = m21 * sb[a1];
@@ -747,37 +700,19 @@ public class BoxBoxDetector : DiscreteCollisionDetectorInterface
 
     /// <summary>btBoxBoxDetector::getClosestPoints</summary>
     public override void GetClosestPoints(ClosestPointInput input, Result output, IDebugDraw debugDraw, bool swapResults = false)
+        => GetClosestPoints(box1, in input.transformA, box2, in input.transformB, output);
+
+    internal static void GetClosestPoints(BoxShape box1, in Transform transformA,
+        BoxShape box2, in Transform transformB, Result output)
     {
-        Transform transformA = input.transformA;
-        Transform transformB = input.transformB;
-
-        Span<btScalar> r1 = stackalloc btScalar[12];
-        Span<btScalar> r2 = stackalloc btScalar[12];
-
-        for (int j = 0; j < 3; j++)
-        {
-            Vector3 rowA = transformA.Basis.Row(j);
-            Vector3 rowB = transformB.Basis.Row(j);
-            r1[0 + 4 * j] = rowA.X;
-            r2[0 + 4 * j] = rowB.X;
-
-            r1[1 + 4 * j] = rowA.Y;
-            r2[1 + 4 * j] = rowB.Y;
-
-            r1[2 + 4 * j] = rowA.Z;
-            r2[2 + 4 * j] = rowB.Z;
-        }
-
-        int maxc = 4;
-
         DBoxBox2(transformA.Origin,
-            r1,
+            transformA.Basis,
             2 * box1.HalfExtentsWithMargin,
             transformB.Origin,
-            r2,
+            transformB.Basis,
             2 * box2.HalfExtentsWithMargin,
             out _, out _, out _,
-            maxc,
+            4,
             output);
     }
 }

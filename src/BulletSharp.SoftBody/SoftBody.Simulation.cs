@@ -15,6 +15,9 @@ public class RayFromToCaster : Dbvt.ICollide
     internal int tests;
 
     public RayFromToCaster(in Vector3 rayFrom, in Vector3 rayTo, btScalar mxt)
+        => Reset(in rayFrom, in rayTo, mxt);
+
+    internal void Reset(in Vector3 rayFrom, in Vector3 rayTo, btScalar mxt)
     {
         this.rayFrom = rayFrom;
         rayNormalizedDirection = rayTo - rayFrom;
@@ -137,7 +140,29 @@ public partial class SoftBody
     [ThreadStatic]
     private static Vector3[] t_treePoints;
 
-    private static DbvtNode BuildTreeBottomUp(List<DbvtNode> leafNodes, List<List<int>> adj)
+    [ThreadStatic]
+    private static RayFromToCaster t_faceCaster;
+
+    // Pairing always takes the first available neighbor. Keep the same ascending
+    // order as the original all-pairs scan, including for non-manifold meshes.
+    private static void SortNeighbors(Span<List<int>> adjacency)
+    {
+        foreach (List<int> neighbors in adjacency)
+        {
+            if (neighbors.Count < 2)
+                continue;
+            neighbors.Sort();
+            int count = 1;
+            for (int i = 1; i < neighbors.Count; i++)
+            {
+                if (neighbors[i] != neighbors[count - 1])
+                    neighbors[count++] = neighbors[i];
+            }
+            neighbors.RemoveRange(count, neighbors.Count - count);
+        }
+    }
+
+    private static DbvtNode BuildTreeBottomUp(List<DbvtNode> leafNodes, List<int>[] adj)
     {
         int nCount = leafNodes.Count;
         if (nCount == 0)
@@ -145,27 +170,29 @@ public partial class SoftBody
             return null;
         }
 
+        var parents = new int[nCount];
+        var newLeafNodes = new List<DbvtNode>((nCount + 1) / 2);
+        List<int>[] newAdj = null;
         while (nCount > 1)
         {
-            bool[] marked = new bool[nCount];
-            var newLeafNodes = new List<DbvtNode>();
-            var childIds = new List<(int First, int Second)>();
+            Array.Fill(parents, -1, 0, nCount);
+            newLeafNodes.Clear();
 
             // Pair adjacent nodes into new parent node
             for (int i = 0; i < nCount; ++i)
             {
-                if (marked[i])
+                if (parents[i] >= 0)
                 {
                     continue;
                 }
-                marked[i] = true;
+                parents[i] = newLeafNodes.Count;
 
                 bool merged = false;
                 List<int> adjI = adj[i];
                 for (int j = 0; j < adjI.Count; ++j)
                 {
                     int n = adjI[j];
-                    if (!marked[n])
+                    if (parents[n] < 0)
                     {
                         var node = new DbvtNode
                         {
@@ -177,16 +204,14 @@ public partial class SoftBody
                         leafNodes[i].parent = node;
                         leafNodes[n].parent = node;
                         newLeafNodes.Add(node);
-                        childIds.Add((i, n));
+                        parents[n] = parents[i];
                         merged = true;
-                        marked[n] = true;
                         break;
                     }
                 }
                 if (!merged)
                 {
                     newLeafNodes.Add(leafNodes[i]);
-                    childIds.Add((i, -1));
                 }
             }
 
@@ -223,50 +248,26 @@ public partial class SoftBody
                 return leafNodes[0];
             }
 
-            // Update adjacency matrix
-            var newAdj = new List<List<int>>(newLeafNodes.Count);
-            for (int i = 0; i < newLeafNodes.Count; ++i)
+            // Project existing edges onto the new parents instead of comparing
+            // every pair of subtrees. Internal edges disappear after merging.
+            newAdj ??= new List<int>[newLeafNodes.Count];
+            for (int i = 0; i < newLeafNodes.Count; i++)
+                (newAdj[i] ??= new List<int>()).Clear();
+            for (int i = 0; i < nCount; i++)
             {
-                newAdj.Add(new List<int>());
-            }
-            for (int i = 0; i < newLeafNodes.Count; ++i)
-            {
-                for (int j = i + 1; j < newLeafNodes.Count; ++j)
+                int parent = parents[i];
+                foreach (int neighbor in adj[i])
                 {
-                    bool neighbor = false;
-                    List<int> leftChildNeighbors = adj[childIds[i].First];
-                    for (int k = 0; k < leftChildNeighbors.Count; ++k)
-                    {
-                        if (leftChildNeighbors[k] == childIds[j].First ||
-                            leftChildNeighbors[k] == childIds[j].Second)
-                        {
-                            neighbor = true;
-                            break;
-                        }
-                    }
-                    if (!neighbor && childIds[i].Second != -1)
-                    {
-                        List<int> rightChildNeighbors = adj[childIds[i].Second];
-                        for (int k = 0; k < rightChildNeighbors.Count; ++k)
-                        {
-                            if (rightChildNeighbors[k] == childIds[j].First ||
-                                rightChildNeighbors[k] == childIds[j].Second)
-                            {
-                                neighbor = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (neighbor)
-                    {
-                        newAdj[i].Add(j);
-                        newAdj[j].Add(i);
-                    }
+                    int other = parents[neighbor];
+                    if (parent != other)
+                        newAdj[parent].Add(other);
                 }
             }
+            SortNeighbors(newAdj.AsSpan(0, newLeafNodes.Count));
 
-            leafNodes = newLeafNodes;
-            adj = newAdj;
+            // Each successive level is smaller, so reuse both sets of buffers.
+            (leafNodes, newLeafNodes) = (newLeafNodes, leafNodes);
+            (adj, newAdj) = (newAdj, adj);
             nCount = leafNodes.Count;
         }
 
@@ -293,36 +294,41 @@ public partial class SoftBody
             f.leaf = node;
         }
 
-        var adj = new List<List<int>>(faceCount);
+        // Assign local ids by reference, independent of user-editable Node.Index.
+        var ids = new Dictionary<Node, int>(nodes.Count, ReferenceEqualityComparer.Instance);
+        var adj = new List<int>[faceCount];
+        var lastEdge = new Dictionary<(int, int), int>(faceCount * 2);
+        var previous = new int[faceCount * 3];
         for (int i = 0; i < faceCount; ++i)
         {
-            adj.Add(new List<int>());
-        }
+            adj[i] = new List<int>(3);
+            Node[] vertices = faces[i].n;
+            for (int j = 0; j < 3; j++)
+                ids.TryAdd(vertices[j], ids.Count);
 
-        // Construct the adjacency list for triangles sharing an edge (two vertices)
-        for (int i = 0; i < faceCount; ++i)
-        {
-            for (int j = i + 1; j < faceCount; ++j)
+            int a = ids[vertices[2]];
+            for (int j = 0; j < 3; j++)
             {
-                int dup = 0;
-                for (int k = 0; k < 3; ++k)
+                int b = ids[vertices[j]];
+                var key = a < b ? (a, b) : (b, a);
+                // Link all earlier faces on this edge, even when more than two
+                // share it. Edge number / 3 gives the owning face.
+                int edge = i * 3 + j;
+                previous[edge] = lastEdge.GetValueOrDefault(key, -1);
+                lastEdge[key] = edge;
+                for (int e = previous[edge]; e >= 0; e = previous[e])
                 {
-                    for (int l = 0; l < 3; ++l)
+                    int other = e / 3;
+                    if (other != i)
                     {
-                        if (ReferenceEquals(faces[i].n[k], faces[j].n[l]))
-                        {
-                            ++dup;
-                            break;
-                        }
-                    }
-                    if (dup == 2)
-                    {
-                        adj[i].Add(j);
-                        adj[j].Add(i);
+                        adj[i].Add(other);
+                        adj[other].Add(i);
                     }
                 }
+                a = b;
             }
         }
+        SortNeighbors(adj);
 
         fdbvt.root = BuildTreeBottomUp(leafNodes, adj);
         fdbvt.leaves = faceCount;
@@ -350,14 +356,22 @@ public partial class SoftBody
             n.leaf = node;
         }
 
-        var adj = new List<List<int>>(nodeCount);
+        var adj = new List<int>[nodeCount];
         int[] oldId = new int[nodeCount];
         for (int i = 0; i < nodeCount; ++i)
         {
-            adj.Add(new List<int>());
             oldId[i] = nodes[i].index;
             nodes[i].index = i;
         }
+
+        var degree = new int[nodeCount];
+        foreach (Link link in links)
+        {
+            degree[link.n[0].index]++;
+            degree[link.n[1].index]++;
+        }
+        for (int i = 0; i < nodeCount; ++i)
+            adj[i] = new List<int>(degree[i]);
 
         for (int i = 0; i < links.Count; ++i)
         {
@@ -732,7 +746,8 @@ public partial class SoftBody
         bool asPressure = kPR != 0;
         bool asVolume = kVC > 0;
         bool asAero = asLift || asDrag;
-        bool useMedium = asAero;
+        bool vertexAero = asAero && cfg.aeromodel < AeroModel.FTwoSided;
+        bool faceAero = asAero && cfg.aeromodel >= AeroModel.FTwoSided;
         bool useVolume = asPressure || asVolume;
 
         btScalar volume;
@@ -746,12 +761,12 @@ public partial class SoftBody
         }
 
         // Per-vertex forces
-        for (int i = 0, ni = nodes.Count; i < ni; ++i)
+        for (int i = 0, ni = vertexAero || useVolume ? nodes.Count : 0; i < ni; ++i)
         {
             Node n = nodes[i];
             if (n.im > 0)
             {
-                if (useMedium)
+                if (vertexAero)
                 {
                     AddAeroForceToNode(in windVelocity, i);
                 }
@@ -767,7 +782,7 @@ public partial class SoftBody
         }
 
         // Per-face forces
-        for (int i = 0, ni = faces.Count; i < ni; ++i)
+        for (int i = 0, ni = faceAero ? faces.Count : 0; i < ni; ++i)
         {
             AddAeroForceToFace(in windVelocity, i);
         }
@@ -929,21 +944,10 @@ public partial class SoftBody
                 }
             }
         }
-        else
+        else if (RayFaceTest(in rayFrom, in rayTo, ref mint, ref index) != 0)
         {
-            // Use DBVT
-            var collider = new RayFromToCaster(in rayFrom, in rayTo, mint);
-            Dbvt.RayTest(fdbvt.root, rayFrom, rayTo, collider);
-            if (collider.face != null)
-            {
-                mint = collider.mint;
-                feature = FeatureType.Face;
-                int faceIndex = collider.face.index;
-                index = (uint)faceIndex < (uint)faces.Count && ReferenceEquals(faces[faceIndex], collider.face)
-                    ? faceIndex
-                    : faces.IndexOf(collider.face);
-                cnt = 1;
-            }
+            feature = FeatureType.Face;
+            cnt = 1;
         }
 
         for (int i = 0, ni = tetras.Count; i < ni; ++i)
@@ -996,18 +1000,22 @@ public partial class SoftBody
 
     public int RayFaceTest(in Vector3 rayFrom, in Vector3 rayTo, ref btScalar mint, ref int index)
     {
-        int cnt = 0;
-        var collider = new RayFromToCaster(in rayFrom, in rayTo, mint);
+        RayFromToCaster collider = t_faceCaster;
+        if (collider == null)
+            t_faceCaster = collider = new RayFromToCaster(in rayFrom, in rayTo, mint);
+        else
+            collider.Reset(in rayFrom, in rayTo, mint);
         Dbvt.RayTest(fdbvt.root, rayFrom, rayTo, collider);
-        if (collider.face != null)
-        {
-            mint = collider.mint;
-            int faceIndex = collider.face.index;
-            index = (uint)faceIndex < (uint)faces.Count && ReferenceEquals(faces[faceIndex], collider.face)
-                ? faceIndex
-                : faces.IndexOf(collider.face);
-            cnt = 1;
-        }
-        return cnt;
+        Face hit = collider.face;
+        if (hit == null)
+            return 0;
+
+        collider.face = null; // Do not retain the mesh in thread-local storage.
+        mint = collider.mint;
+        int faceIndex = hit.index;
+        index = (uint)faceIndex < (uint)faces.Count && ReferenceEquals(faces[faceIndex], hit)
+            ? faceIndex
+            : faces.IndexOf(hit);
+        return 1;
     }
 }
