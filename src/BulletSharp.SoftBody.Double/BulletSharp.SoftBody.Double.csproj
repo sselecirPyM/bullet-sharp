@@ -15,7 +15,7 @@
   <!-- NuGet package metadata (double precision / double) -->
   <PropertyGroup>
     <PackageId>BulletSharp.PureCSharp.SoftBody.Double</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Authors>bullet-sharp contributors</Authors>
     <Description>Classic btSoftBody module (ropes, cloth, pressure/tetrahedral soft bodies, SparseSdf, soft-rigid coupling) for BulletSharp.PureCSharp.Double, double-precision (double) build.</Description>
     <PackageTags>bullet;physics;bulletsharp;softbody;cloth;physics-engine;double-precision;double</PackageTags>

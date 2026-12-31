@@ -19,7 +19,7 @@
   <!-- NuGet package metadata (single precision / float) -->
   <PropertyGroup>
     <PackageId>BulletSharp.PureCSharp</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Authors>bullet-sharp contributors</Authors>
     <Description>Pure C# port of the Bullet Physics engine, single-precision (float) build (rigid body dynamics, collision detection, constraints). API-compatible with BulletSharp; no native dependencies.</Description>
     <PackageTags>bullet;physics;bulletsharp;collision;physics-engine;single-precision;float</PackageTags>
