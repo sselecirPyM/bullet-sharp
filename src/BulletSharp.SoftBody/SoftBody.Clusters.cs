@@ -743,10 +743,9 @@ public partial class CJoint
 
         if (bodies[0].soft != null && ReferenceEquals(bodies[0].soft, bodies[1].soft))
         {
-            // ReSharper disable EqualExpressionComparison
-            if ((impulse.velocity.X == impulse.velocity.X) &&
-                (impulse.velocity.Y == impulse.velocity.Y) &&
-                (impulse.velocity.Z == impulse.velocity.Z))
+            if (!btScalar.IsNaN(impulse.velocity.X) &&
+                !btScalar.IsNaN(impulse.velocity.Y) &&
+                !btScalar.IsNaN(impulse.velocity.Z))
             {
                 if (impulse.asVelocity != 0)
                 {
@@ -760,7 +759,6 @@ public partial class CJoint
                     }
                 }
             }
-            // ReSharper restore EqualExpressionComparison
         }
         else
         {

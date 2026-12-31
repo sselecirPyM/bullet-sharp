@@ -472,8 +472,10 @@ public struct RContact
     internal btScalar c2;
     internal btScalar c3;
     internal btScalar c4;
+#pragma warning disable CS0649 // Kept to match btSoftBody::RContact fields
     internal Vector3 t1;
     internal Vector3 t2;
+#pragma warning restore CS0649
 
     public sCti Cti
     {
